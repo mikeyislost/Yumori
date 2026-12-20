@@ -90,6 +90,7 @@ jobs:
 
       - name: Native libraries for the TV (Isar, rhttp)
         run: |
+          set -o pipefail
           mkdir -p logs
           bash scripts/tv_tizen_native.sh native 2>&1 | tee logs/native.txt
 

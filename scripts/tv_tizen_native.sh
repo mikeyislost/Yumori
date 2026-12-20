@@ -32,6 +32,9 @@ rustup target add "$T"
 export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABI_LINKER=/tmp/tizen-cc
 export CC_armv7_unknown_linux_gnueabi=/tmp/tizen-cc CXX_armv7_unknown_linux_gnueabi=/tmp/tizen-cxx
 export AR_armv7_unknown_linux_gnueabi="$GCC_DIR/bin/arm-linux-gnueabi-ar"
+# Rust now links with its own lld, which chokes on the rootstrap's libutil.so;
+# the GNU linker (last -fuse-ld wins) reads it fine.
+export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABI_RUSTFLAGS="-C link-arg=-fuse-ld=bfd"
 export BINDGEN_EXTRA_CLANG_ARGS="--target=armv7-linux-gnueabi --sysroot=$SYSROOT"
 
 # Isar core
@@ -41,8 +44,9 @@ git clone -q --depth 1 --branch 3.3.0-dev.3 https://github.com/isar-community/is
 find /tmp/isar-src -path "*$T/release/*" -name 'libisar*.so' | head -n 1 | xargs -I{} cp {} "$OUT/libisar.so"
 
 # rhttp
-(cd packages/rhttp/rust && RUSTFLAGS="--cfg reqwest_unstable" cargo build --release --target "$T")
+(cd packages/rhttp/rust && CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABI_RUSTFLAGS="-C link-arg=-fuse-ld=bfd --cfg reqwest_unstable" cargo build --release --target "$T")
 cp "packages/rhttp/rust/target/$T/release/librhttp.so" "$OUT/librhttp.so"
 
+test -s "$OUT/libisar.so" && test -s "$OUT/librhttp.so"
 file "$OUT"/*.so
 ls -la "$OUT"
