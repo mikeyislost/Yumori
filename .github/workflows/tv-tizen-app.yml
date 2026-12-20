@@ -1,0 +1,195 @@
+# Yumori for Samsung TVs (Tizen), built with flutter-tizen.
+# Same app and TV layout as the LG build; Samsung's own plugins, player and
+# native libraries instead of LG's. Run by hand or by pushing to wip/tv-tizen*.
+#
+# The package is signed with a throwaway Tizen certificate made here. A
+# retail Samsung TV only installs apps signed with a Samsung certificate
+# that lists the TV's DUID, so it's signed again on the PC before installing
+# (or here, once SAMSUNG_AUTHOR_P12 / SAMSUNG_DISTRIBUTOR_P12 secrets exist).
+name: TV Samsung app
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['wip/tv-tizen*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: tv-tizen-app-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # flutter-tizen on Flutter 3.41.9 (the app is on 3.41.6). Newer
+  # flutter-tizen commits move to Flutter 3.44+.
+  FLUTTER_TIZEN_REF: 29a08c646ea9f98e2ed1f75785a4339ae1bfc8d9
+  TV_APP_ID: com.mikeyislost.yumori.tv
+  TV_APP_TITLE: Yumori
+  TV_APP_FILE: Yumori-Samsung-TV.tpk
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Linux packages
+        run: |
+          sudo add-apt-repository -y ppa:deadsnakes/ppa
+          sudo apt-get update
+          sudo apt-get install -y libncurses5 python3.8 libpython3.8 gettext \
+            libkf5itemmodels5 libkf5kiowidgets5 libkchart2 dbus-x11 gnome-keyring \
+            curl unzip cmake pkg-config file clang libclang-dev imagemagick
+          git config --global user.name "Yumori CI"
+          git config --global user.email "ci@users.noreply.github.com"
+
+      - name: Tizen SDK (CLI)
+        run: |
+          curl -fL --retry 3 https://download.tizen.org/sdk/Installer/tizen-sdk_10.0/web-cli_Tizen_SDK_10.0_ubuntu-64.bin -o install.bin
+          chmod a+x install.bin
+          ./install.bin --accept-license "$HOME/tizen-studio"
+          rm install.bin
+          "$HOME/tizen-studio/package-manager/package-manager-cli.bin" install \
+            NativeToolchain-Gcc-9.2 IOT-Headed-6.0-NativeAppDevelopment-CLI
+          echo "$HOME/tizen-studio/tools/ide/bin" >> "$GITHUB_PATH"
+          ls "$HOME/tizen-studio/tools"
+
+      - name: Certificate profile (throwaway, for the build)
+        run: |
+          export PATH=$PATH:$HOME/tizen-studio/tools/ide/bin
+          dbus-run-session -- bash -c "
+          echo tizen | gnome-keyring-daemon --unlock &&
+          tizen certificate -a yumori -p tizen -f yumori &&
+          tizen security-profiles add -n yumori \
+            -a $HOME/tizen-studio-data/keystore/author/yumori.p12 -p tizen
+          "
+
+      - name: flutter-tizen
+        run: |
+          git clone https://github.com/flutter-tizen/flutter-tizen.git "$HOME/flutter-tizen"
+          git -C "$HOME/flutter-tizen" checkout -q "$FLUTTER_TIZEN_REF"
+          echo "$HOME/flutter-tizen/bin" >> "$GITHUB_PATH"
+          "$HOME/flutter-tizen/bin/flutter-tizen" doctor -v || true
+
+      - name: Rust (for Isar and rhttp)
+        run: rustup toolchain install stable --profile minimal
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            packages/rhttp/rust/target
+          key: tizen-rust-${{ hashFiles('packages/rhttp/rust/Cargo.lock') }}
+
+      - name: Native libraries for the TV (Isar, rhttp)
+        run: |
+          mkdir -p logs
+          bash scripts/tv_tizen_native.sh native 2>&1 | tee logs/native.txt
+
+      - name: Setup environment
+        env:
+          AL_CLIENT_ID: ${{ secrets.AL_CLIENT_ID }}
+          AL_CLIENT_SECRET: ${{ secrets.AL_CLIENT_SECRET }}
+          SIMKL_CLIENT_ID: ${{ secrets.SIMKL_CLIENT_ID }}
+          SIMKL_CLIENT_SECRET: ${{ secrets.SIMKL_CLIENT_SECRET }}
+          MAL_CLIENT_ID: ${{ secrets.MAL_CLIENT_ID }}
+          MAL_CLIENT_SECRET: ${{ secrets.MAL_CLIENT_SECRET }}
+          CALLBACK_SCHEME: ${{ secrets.CALLBACK_SCHEME }}
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+          COMMENTS_BASE_URL: ${{ secrets.COMMENTS_BASE_URL }}
+        run: |
+          cat > .env << EOF
+          AL_CLIENT_ID=$AL_CLIENT_ID
+          AL_CLIENT_SECRET=$AL_CLIENT_SECRET
+          SIMKL_CLIENT_ID=$SIMKL_CLIENT_ID
+          SIMKL_CLIENT_SECRET=$SIMKL_CLIENT_SECRET
+          MAL_CLIENT_ID=$MAL_CLIENT_ID
+          MAL_CLIENT_SECRET=$MAL_CLIENT_SECRET
+          CALLBACK_SCHEME=${CALLBACK_SCHEME:-anymex://callback}
+          TMDB_API_KEY=$TMDB_API_KEY
+          COMMENTS_BASE_URL=${COMMENTS_BASE_URL:-http://anymex.duckdns.org:8000/functions/v1}
+          APP_CHANNEL=beta
+          APP_VERSION_TAG=tv-tizen
+          EOF
+
+      - name: Add the Tizen platform
+        run: |
+          mkdir -p logs
+          # The manga reader's C++ image decoder (a build hook) needs a
+          # Tizen C compiler flutter-tizen doesn't give hooks; manga is
+          # hidden, so the TV build leaves it out.
+          rm -rf hook
+          flutter-tizen create --platforms tizen --tizen-language csharp --org com.mikeyislost --project-name anymex . 2>&1 | tee logs/create.txt
+          convert ios/Runner/Assets.xcassets/AppIcon.appiconset/Icon-App-1024x1024@1x.png -resize 512x512 /tmp/yumori-512.png
+          python3 scripts/tv_tizen_project.py "$TV_APP_ID" "$TV_APP_TITLE" "1.0.${{ github.run_number }}" /tmp/yumori-512.png native/*.so
+
+      - name: Samsung's plugin parts
+        run: |
+          # Each one alone, so one that doesn't fit the app's versions
+          # (pub says why in the log) doesn't stop the rest.
+          for p in path_provider_tizen shared_preferences_tizen url_launcher_tizen \
+                   device_info_plus_tizen package_info_plus_tizen video_player_tizen \
+                   wakelock_plus_tizen; do
+            if flutter-tizen pub add "$p" > "logs/add-$p.txt" 2>&1; then echo "added $p"; else echo "SKIPPED $p"; tail -15 "logs/add-$p.txt"; fi
+          done
+          flutter-tizen pub get 2>&1 | tail -20
+
+      - name: Analyze
+        continue-on-error: true
+        run: |
+          flutter-tizen analyze --no-fatal-infos --no-fatal-warnings lib > logs/analyze.txt 2>&1 || true
+          grep -E "^\s*error" logs/analyze.txt | head -100 || true
+
+      - name: Build for Samsung TVs
+        run: |
+          dbus-run-session -- bash -c "
+          echo tizen | gnome-keyring-daemon --unlock &&
+          flutter-tizen build tpk --device-profile tv --release --security-profile yumori \
+            --dart-define=ANYMEX_TIZEN=true -v > logs/build.txt 2>&1
+          " || { grep -nE "error|Error|FAILED|failed|undefined reference|No such file" logs/build.txt | tail -80; tail -80 logs/build.txt; exit 1; }
+          tail -20 logs/build.txt
+          TPK=$(find build/tizen -name '*.tpk' | head -n 1)
+          echo "TPK=$TPK" >> "$GITHUB_ENV"
+          unzip -l "$TPK" | grep -E "lib/|\.xml|\.dll$" | head -40
+
+      - name: Which plugins have a Tizen part
+        if: always()
+        run: |
+          cat .flutter-plugins-dependencies 2>/dev/null | python3 -c "
+          import json,sys
+          d=json.load(sys.stdin)['plugins']
+          for k in sorted(d): print(k, ':', ', '.join(sorted(p['name'] for p in d[k])))
+          " > logs/plugins.txt || true
+          grep -E "^tizen" logs/plugins.txt || true
+
+      - name: Publish (tv-tizen-test pre-release)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -e
+          TAG=tv-tizen-test
+          cp "$TPK" "$TV_APP_FILE"
+          gh api "repos/$REPO/releases/tags/$TAG" >/dev/null 2>&1 || \
+            gh api -X POST "repos/$REPO/releases" -f tag_name="$TAG" -f target_commitish="$GITHUB_SHA" \
+              -f name="Yumori for Samsung TVs (test)" -F prerelease=true \
+              -f body="Test builds of Yumori for Samsung (Tizen) TVs. Sign with your Samsung certificate before installing." >/dev/null
+          REL_ID=$(gh api "repos/$REPO/releases/tags/$TAG" --jq .id)
+          OLD=$(gh api "repos/$REPO/releases/$REL_ID/assets" --jq ".[] | select(.name == \"$TV_APP_FILE\") | .id")
+          if [ -n "$OLD" ]; then gh api -X DELETE "repos/$REPO/releases/assets/$OLD"; fi
+          curl -fsS -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/octet-stream" \
+            --data-binary @"$TV_APP_FILE" "https://uploads.github.com/repos/$REPO/releases/$REL_ID/assets?name=$TV_APP_FILE" >/dev/null
+          echo "published $TV_APP_FILE ($(stat -c %s "$TV_APP_FILE") bytes), version 1.0.${{ github.run_number }}"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tv-tizen-logs
+          path: logs/

@@ -43,6 +43,12 @@ class TvBackKey {
 
   /// Tells the runner what the setting says (on at start already).
   static Future<void> apply() async {
+    if (PlusWebos.isTizen) {
+      // Samsung hands Back to Flutter apps already.
+      _working = true;
+      status.value = 'Back is handled by the app (Samsung)';
+      return;
+    }
     if (!PlusWebos.isTv) return;
     final on = enabled;
     try {
@@ -62,7 +68,7 @@ class TvBackKey {
 
   /// The runner's own notes (newest last).
   static Future<List<String>> nativeLog() async {
-    if (!PlusWebos.isTv) return const [];
+    if (!PlusWebos.isWebos) return const [];
     try {
       final r = await _channel.send('log');
       if (r == null) return const ['(no runner channel in this build)'];
