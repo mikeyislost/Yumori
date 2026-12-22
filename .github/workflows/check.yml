@@ -11,6 +11,11 @@ name: Check (no release)
 on:
   push:
     branches: ["wip/**"]
+  # Pull requests into beta (nothing is released).
+  pull_request:
+    branches: [beta]
+    paths-ignore:
+      - "**.md"
   workflow_dispatch:
     inputs:
       upgrade:
